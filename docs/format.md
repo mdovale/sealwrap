@@ -254,7 +254,9 @@ stage, so applied file modes cannot block that cleanup.
 
 Pack and unpack hold one directory descriptor per level of nesting. A tree
 nested deeper than the process's open-file limit fails with an OS error
-and leaves no output.
+and leaves no output. The command-line tool raises its soft limit to 4096
+descriptors where the hard limit allows, which covers the deepest path the
+format permits.
 
 ## Streaming and the open_stream rule
 

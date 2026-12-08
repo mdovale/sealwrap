@@ -21,6 +21,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.scripts]
+sealwrap = "sealwrap.cli:main"
+
 [dependency-groups]
 dev = [
     "mypy>=1.10",
