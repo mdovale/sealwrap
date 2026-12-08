@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "sealwrap"
 version = "0.1.0"
 description = "Pack files and directories into one encrypted container."
+readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
