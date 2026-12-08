@@ -1,17 +1,24 @@
-"""Cipher suites and chunk encryption.
+"""Cipher suites, chunk encryption, and file key wrapping.
 
 This is the only module that imports cryptography.
 """
 
 import enum
+import secrets
 import struct
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+from cryptography.hazmat.primitives.keywrap import (
+    InvalidUnwrap,
+    aes_key_unwrap,
+    aes_key_wrap,
+)
 
 from sealwrap.errors import AuthenticationError, FormatError, SealwrapError
 
 KEY_SIZE = 32
+WRAPPED_KEY_SIZE = KEY_SIZE + 8
 NONCE_SIZE = 12
 TAG_SIZE = 16
 
@@ -42,6 +49,27 @@ def suite_from_name(name: str) -> Suite:
         choices = ", ".join(SUITE_NAMES)
         raise ValueError(f"unknown cipher {name!r}; choose one of {choices}")
     return suite
+
+
+def new_file_key() -> bytes:
+    """Return a new random key for one container's payload."""
+    return secrets.token_bytes(KEY_SIZE)
+
+
+def wrap_key(kek: bytes, file_key: bytes) -> bytes:
+    """Wrap the file key under the KEK with AES key wrap (RFC 3394)."""
+    return aes_key_wrap(kek, file_key)
+
+
+def unwrap_key(kek: bytes, wrapped_key: bytes) -> bytes:
+    """Recover the file key. A wrong KEK raises AuthenticationError."""
+    try:
+        file_key: bytes | None = aes_key_unwrap(kek, wrapped_key)
+    except InvalidUnwrap:
+        file_key = None
+    if file_key is None:
+        raise AuthenticationError
+    return file_key
 
 
 class ChunkCipher:
