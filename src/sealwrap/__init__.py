@@ -6,10 +6,12 @@ from sealwrap.errors import (
     SealwrapError,
     UnsafePathError,
 )
+from sealwrap.kdf import KdfParams
 
 __all__ = [
     "AuthenticationError",
     "FormatError",
+    "KdfParams",
     "SealwrapError",
     "UnsafePathError",
 ]
