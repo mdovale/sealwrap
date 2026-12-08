@@ -1,6 +1,6 @@
 """Pack files and directories into one encrypted container."""
 
-from sealwrap.archive import Member, list_members
+from sealwrap.archive import Member, list_members, pack
 from sealwrap.errors import (
     AuthenticationError,
     FormatError,
@@ -19,5 +19,6 @@ __all__ = [
     "UnsafePathError",
     "list_members",
     "open_stream",
+    "pack",
     "seal_stream",
 ]
