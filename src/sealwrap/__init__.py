@@ -6,6 +6,7 @@ from sealwrap.errors import (
     SealwrapError,
     UnsafePathError,
 )
+from sealwrap.format import open_stream, seal_stream
 from sealwrap.kdf import KdfParams
 
 __all__ = [
@@ -14,4 +15,6 @@ __all__ = [
     "KdfParams",
     "SealwrapError",
     "UnsafePathError",
+    "open_stream",
+    "seal_stream",
 ]

@@ -3,15 +3,19 @@
 import secrets
 import struct
 from dataclasses import dataclass
+from typing import BinaryIO
 
 from sealwrap.crypto import (
     KEY_SIZE,
+    TAG_SIZE,
+    ChunkCipher,
     Suite,
     new_file_key,
+    suite_from_name,
     unwrap_key,
     wrap_key,
 )
-from sealwrap.errors import AuthenticationError, FormatError
+from sealwrap.errors import AuthenticationError, FormatError, SealwrapError
 from sealwrap.kdf import (
     SALT_SIZE,
     KdfParams,
@@ -179,3 +183,207 @@ def unlock(header: Header, *, passphrase: str | None, key: bytes | None) -> byte
             raise AuthenticationError
         kek = derive_kek(encode_passphrase(passphrase), header.salt, header.kdf_params)
     return unwrap_key(kek, header.wrapped_key)
+
+
+def read_exact(src: BinaryIO, size: int) -> bytes:
+    """Read size bytes, looping over short reads. Fewer means end of input."""
+    data = src.read(size)
+    if len(data) == size or not data:
+        return data
+    pieces = [data]
+    remaining = size - len(data)
+    while remaining:
+        piece = src.read(remaining)
+        if not piece:
+            break
+        pieces.append(piece)
+        remaining -= len(piece)
+    return b"".join(pieces)
+
+
+def write_all(dst: BinaryIO, data: bytes) -> None:
+    """Write every byte of data, looping over partial writes."""
+    view = memoryview(data)
+    while view:
+        written = dst.write(view)
+        if not written:
+            raise SealwrapError("the output stopped accepting data")
+        view = view[written:]
+
+
+class StreamWriter:
+    """Cuts plaintext into chunks, seals them, and writes them out.
+
+    Every chunk but the last holds exactly chunk_size bytes. A full chunk is
+    held back until more data arrives, because only close() knows which
+    chunk is final.
+    """
+
+    def __init__(self, dst: BinaryIO, cipher: ChunkCipher, chunk_size: int) -> None:
+        self._dst = dst
+        self._cipher = cipher
+        self._chunk_size = chunk_size
+        self._pending = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self._pending += data
+        while len(self._pending) > self._chunk_size:
+            chunk = bytes(self._pending[: self._chunk_size])
+            del self._pending[: self._chunk_size]
+            write_all(self._dst, self._cipher.seal(chunk, final=False))
+
+    def close(self) -> None:
+        """Seal what is left as the final chunk."""
+        write_all(self._dst, self._cipher.seal(bytes(self._pending), final=True))
+        self._pending.clear()
+
+
+class StreamReader:
+    """Reads the plaintext of a container, one authenticated chunk at a time.
+
+    No byte of a chunk is returned before that chunk's tag has verified.
+    """
+
+    def __init__(self, src: BinaryIO, cipher: ChunkCipher, chunk_size: int) -> None:
+        self._src = src
+        self._cipher = cipher
+        self._chunk_size = chunk_size
+        self._lookahead = b""
+        self._finished = False
+        self._plaintext = b""
+        self._offset = 0
+
+    @property
+    def position(self) -> int:
+        """Plaintext bytes returned so far."""
+        unread = len(self._plaintext) - self._offset
+        return self._cipher.plaintext_bytes - unread
+
+    def read_chunk(self) -> bytes:
+        """Return the rest of the current chunk, or the next one.
+
+        Returns b"" only after the final chunk has authenticated.
+        """
+        if self._offset < len(self._plaintext):
+            rest = self._plaintext[self._offset :]
+            self._plaintext, self._offset = b"", 0
+            return rest
+        if self._finished:
+            return b""
+        return self._open_next_chunk()
+
+    def read(self, size: int) -> bytes:
+        """Return size bytes, or fewer only at the end of the plaintext."""
+        pieces = []
+        remaining = size
+        while remaining:
+            if self._offset == len(self._plaintext):
+                if self._finished:
+                    break
+                self._plaintext, self._offset = self._open_next_chunk(), 0
+                continue
+            piece = self._plaintext[self._offset : self._offset + remaining]
+            self._offset += len(piece)
+            remaining -= len(piece)
+            pieces.append(piece)
+        return b"".join(pieces)
+
+    def _open_next_chunk(self) -> bytes:
+        stored_size = self._chunk_size + TAG_SIZE
+        ciphertext = self._lookahead + read_exact(
+            self._src, stored_size - len(self._lookahead)
+        )
+        final = len(ciphertext) < stored_size
+        if not final:
+            self._lookahead = read_exact(self._src, 1)
+            final = not self._lookahead
+        plaintext = self._cipher.open(ciphertext, final=final)
+        if final:
+            self._finished = True
+            if not plaintext and self._cipher.next_index > 1:
+                raise FormatError("the final chunk is empty")
+        return plaintext
+
+
+def start_container(
+    dst: BinaryIO,
+    *,
+    passphrase: str | None,
+    key: bytes | None,
+    suite: Suite,
+    chunk_size: int,
+    kdf_params_for_tests: KdfParams | None,
+) -> StreamWriter:
+    """Write a new header to dst and return a writer for the plaintext."""
+    header, file_key = new_header(
+        passphrase=passphrase,
+        key=key,
+        suite=suite,
+        chunk_size=chunk_size,
+        kdf_params_for_tests=kdf_params_for_tests,
+    )
+    header_bytes = header.to_bytes()
+    write_all(dst, header_bytes)
+    cipher = ChunkCipher(suite, file_key, header_bytes)
+    return StreamWriter(dst, cipher, chunk_size)
+
+
+def open_container(
+    src: BinaryIO, *, passphrase: str | None, key: bytes | None
+) -> StreamReader:
+    """Read and check the header of src and return a reader for the plaintext."""
+    check_secret(passphrase, key)
+    header_bytes = read_exact(src, HEADER_SIZE)
+    header = Header.from_bytes(header_bytes)
+    file_key = unlock(header, passphrase=passphrase, key=key)
+    cipher = ChunkCipher(header.suite, file_key, header_bytes)
+    return StreamReader(src, cipher, header.chunk_size)
+
+
+def seal_stream(
+    src: BinaryIO,
+    dst: BinaryIO,
+    *,
+    passphrase: str | None = None,
+    key: bytes | None = None,
+    cipher: str = "aes-256-gcm",
+    kdf_params_for_tests: KdfParams | None = None,
+) -> None:
+    """Encrypt everything read from src into a container written to dst.
+
+    Pass exactly one of passphrase or key. key is 32 raw bytes.
+    kdf_params_for_tests is for test suites only: it is the one way to write
+    Argon2id parameters below the production floor.
+    """
+    suite = suite_from_name(cipher)
+    writer = start_container(
+        dst,
+        passphrase=passphrase,
+        key=key,
+        suite=suite,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        kdf_params_for_tests=kdf_params_for_tests,
+    )
+    while piece := read_exact(src, DEFAULT_CHUNK_SIZE):
+        writer.write(piece)
+    writer.close()
+
+
+def open_stream(
+    src: BinaryIO,
+    dst: BinaryIO,
+    *,
+    passphrase: str | None = None,
+    key: bytes | None = None,
+) -> None:
+    """Decrypt a container read from src and write the plaintext to dst.
+
+    Each chunk is written to dst as soon as its own tag verifies, before the
+    rest of the container has been checked. If this function raises, every
+    byte it wrote to dst is untrusted: discard all of it and do not act on
+    it. A caller that cannot discard bytes already written, such as a pipe,
+    a socket, or an append-only file, must not use open_stream.
+    """
+    reader = open_container(src, passphrase=passphrase, key=key)
+    while chunk := reader.read_chunk():
+        write_all(dst, chunk)
