@@ -248,9 +248,13 @@ The staging directory is then renamed onto the destination with
 appeared in the meantime, the install fails and the destination is left
 as it was.
 
-On any failure or interruption the staging directory is deleted.
-Directories keep mode 0700 at every stage, so applied file modes cannot
-block that cleanup.
+On any failure or interruption the staging directory is deleted, through
+its descriptor rather than its name. Directories keep mode 0700 at every
+stage, so applied file modes cannot block that cleanup.
+
+Pack and unpack hold one directory descriptor per level of nesting. A tree
+nested deeper than the process's open-file limit fails with an OS error
+and leaves no output.
 
 ## Streaming and the open_stream rule
 

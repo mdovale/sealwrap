@@ -28,7 +28,10 @@ StrPath = str | os.PathLike[str]
 
 _OPEN_ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _OPEN_PARENT = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+_OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _CREATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+STAGING_PREFIX = ".sealwrap-partial-"
 
 KIND_END = 0
 KIND_FILE = 1
@@ -85,14 +88,22 @@ def split_path(path: bytes) -> tuple[str, ...]:
     return tuple(check_component(part) for part in path.split(b"/"))
 
 
-def _identity(component: str) -> str:
-    return unicodedata.normalize(
-        "NFC", unicodedata.normalize("NFC", component).casefold()
-    )
+def _identity(path: str) -> str:
+    """Apply NFC and casefold to a whole path.
+
+    Neither one adds, removes, or combines across '/', so this matches
+    folding each component on its own.
+    """
+    folded = unicodedata.normalize("NFC", path).casefold()
+    return unicodedata.normalize("NFC", folded)
 
 
-def _digest(parts: Sequence[str]) -> bytes:
-    return hashlib.blake2b("\0".join(parts).encode(), digest_size=16).digest()
+def _digest(text: str) -> bytes:
+    return hashlib.blake2b(text.encode(), digest_size=16).digest()
+
+
+def _parent(path: str) -> str:
+    return path.rpartition("/")[0]
 
 
 class MemberIndex:
@@ -112,22 +123,22 @@ class MemberIndex:
         if self.count >= MAX_MEMBERS:
             raise FormatError(f"archive has more than {MAX_MEMBERS} members")
         path = "/".join(parts)
-        identities = [_identity(part) for part in parts]
+        identity = _identity(path)
         if len(parts) > 1:
-            parent = self._seen.get(_digest(identities[:-1]))
+            parent = self._seen.get(_digest(_parent(identity)))
             if parent is None or not parent[1]:
                 raise UnsafePathError(f"{path}: parent directory is not declared")
-            if parent[0] != _digest(parts[:-1]):
+            if parent[0] != _digest(_parent(path)):
                 raise UnsafePathError(
                     f"{path}: parent is spelled differently from its directory"
                 )
-        identity = _digest(identities)
-        if identity in self._seen:
+        identity_digest = _digest(identity)
+        if identity_digest in self._seen:
             raise UnsafePathError(
                 f"{path}: same name as an earlier member, ignoring case and "
                 "Unicode normalization"
             )
-        self._seen[identity] = (_digest(parts), is_dir)
+        self._seen[identity_digest] = (_digest(path), is_dir)
         self.count += 1
 
 
@@ -455,3 +466,197 @@ def pack(
             raise
         finally:
             os.close(fd)
+
+
+class _OpenDirectories:
+    """Directories along one path below a root, kept open between calls.
+
+    Members arrive depth first, so the next member usually shares most of
+    its parent path with the last one and nothing has to be reopened.
+    """
+
+    def __init__(self, root_fd: int) -> None:
+        self._root_fd = root_fd
+        self._names: list[str] = []
+        self._fds: list[int] = []
+
+    def open(self, parts: Sequence[str]) -> int:
+        """Return a descriptor for the directory at parts below the root."""
+        shared = 0
+        while (
+            shared < min(len(self._names), len(parts))
+            and self._names[shared] == parts[shared]
+        ):
+            shared += 1
+        self._close_below(shared)
+        for name in parts[shared:]:
+            fd = os.open(name, _OPEN_DIRECTORY, dir_fd=self._current())
+            self._fds.append(fd)
+            self._names.append(name)
+        return self._current()
+
+    def close(self) -> None:
+        self._close_below(0)
+
+    def _current(self) -> int:
+        return self._fds[-1] if self._fds else self._root_fd
+
+    def _close_below(self, depth: int) -> None:
+        while len(self._fds) > depth:
+            os.close(self._fds.pop())
+            self._names.pop()
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
+def _make_directory(name: str, parent_fd: int) -> None:
+    os.mkdir(name, 0o700, dir_fd=parent_fd)
+    fd = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _make_file(name: str, parent_fd: int, pieces: Iterator[bytes]) -> None:
+    fd = os.open(name, _CREATE_FILE, 0o600, dir_fd=parent_fd)
+    try:
+        for piece in pieces:
+            _write_all(fd, piece)
+    finally:
+        os.close(fd)
+
+
+def _extract(stream: StreamReader, root_fd: int) -> list[tuple[tuple[str, ...], int]]:
+    """Create every member below root_fd.
+
+    Returns each file's path and recorded mode, to be applied only once the
+    whole container has authenticated.
+    """
+    index = MemberIndex()
+    modes = []
+    directories = _OpenDirectories(root_fd)
+    try:
+        while (entry := read_member(stream, index)) is not None:
+            member, parts = entry
+            parent_fd = directories.open(parts[:-1])
+            if member.is_dir:
+                _make_directory(parts[-1], parent_fd)
+            else:
+                _make_file(parts[-1], parent_fd, read_payload(stream, member.size))
+                modes.append((parts, member.mode))
+    finally:
+        directories.close()
+    return modes
+
+
+def _apply_modes(root_fd: int, modes: list[tuple[tuple[str, ...], int]]) -> None:
+    """Give each file its recorded mode masked with 0o600, deepest first."""
+    directories = _OpenDirectories(root_fd)
+    try:
+        for parts, mode in sorted(modes, key=lambda item: len(item[0]), reverse=True):
+            parent_fd = directories.open(parts[:-1])
+            fd = os.open(parts[-1], _OPEN_ENTRY, dir_fd=parent_fd)
+            try:
+                os.fchmod(fd, mode & 0o600)
+            finally:
+                os.close(fd)
+    finally:
+        directories.close()
+
+
+@dataclass
+class _Emptying:
+    """A directory being emptied: its descriptor, its name, and what is left."""
+
+    fd: int
+    name: str
+    names: Iterator[str]
+
+
+def _remove_contents(root_fd: int) -> None:
+    """Delete everything below an open directory without following symlinks.
+
+    A stack replaces recursion, because an archive can nest deeper than
+    Python's recursion limit.
+    """
+    stack = [_Emptying(root_fd, "", _names(root_fd))]
+    try:
+        while stack:
+            current = stack[-1]
+            name = next(current.names, None)
+            if name is None:
+                stack.pop()
+                if stack:
+                    os.close(current.fd)
+                    os.rmdir(current.name, dir_fd=stack[-1].fd)
+                continue
+            info = os.stat(name, dir_fd=current.fd, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                os.unlink(name, dir_fd=current.fd)
+                continue
+            fd = os.open(name, _OPEN_DIRECTORY, dir_fd=current.fd)
+            try:
+                stack.append(_Emptying(fd, name, _names(fd)))
+            except BaseException:
+                os.close(fd)
+                raise
+    finally:
+        for emptying in stack[1:]:
+            os.close(emptying.fd)
+
+
+def unpack(
+    source: StrPath,
+    destination: StrPath,
+    *,
+    passphrase: str | None = None,
+    key: bytes | None = None,
+) -> None:
+    """Extract a container into destination, which must not exist.
+
+    Members are written to a staging directory beside destination, which is
+    renamed into place only after the whole container has authenticated and
+    every archive check has passed. On any failure it is deleted.
+
+    Files get their recorded mode masked with 0o600. Directories are 0o700.
+    Pass exactly one of passphrase or key. key is 32 raw bytes.
+    """
+    check_secret(passphrase, key)
+    shown_destination = os.fspath(destination)
+
+    with ExitStack() as cleanup:
+        parent_fd, name = _open_output_parent(destination)
+        cleanup.callback(os.close, parent_fd)
+        if _exists(name, parent_fd):
+            raise SealwrapError(f"{shown_destination} already exists")
+        file = cleanup.enter_context(open(source, "rb"))
+        stream = open_container(file, passphrase=passphrase, key=key)
+
+        staging = STAGING_PREFIX + secrets.token_hex(16)
+        os.mkdir(staging, 0o700, dir_fd=parent_fd)
+        try:
+            staging_fd = os.open(staging, _OPEN_DIRECTORY, dir_fd=parent_fd)
+        except BaseException:
+            with suppress(OSError):
+                os.rmdir(staging, dir_fd=parent_fd)
+            raise
+        try:
+            os.fchmod(staging_fd, 0o700)
+            modes = _extract(stream, staging_fd)
+            _apply_modes(staging_fd, modes)
+            try:
+                rename_noreplace(parent_fd, staging, name)
+            except FileExistsError:
+                raise SealwrapError(f"{shown_destination} already exists") from None
+        except BaseException:
+            with suppress(OSError):
+                _remove_contents(staging_fd)
+                os.rmdir(staging, dir_fd=parent_fd)
+            raise
+        finally:
+            os.close(staging_fd)
