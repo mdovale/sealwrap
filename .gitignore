@@ -1,0 +1,41 @@
+# Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging (hatchling)
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# pytest, mypy, ruff, coverage
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Interrupted pack/unpack staging files
+.sealwrap-*
+
+# Editor and OS leftovers.
+# Containers use a .swp suffix, so only dotfile editor swaps are ignored.
+.DS_Store
+._*
+.idea/
+*~
+\#*#
+.\#*
+.*.sw[a-p]
