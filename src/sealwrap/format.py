@@ -247,7 +247,7 @@ class StreamReader:
     def __init__(self, src: BinaryIO, cipher: ChunkCipher, chunk_size: int) -> None:
         self._src = src
         self._cipher = cipher
-        self._chunk_size = chunk_size
+        self.chunk_size = chunk_size
         self._lookahead = b""
         self._finished = False
         self._plaintext = b""
@@ -289,7 +289,7 @@ class StreamReader:
         return b"".join(pieces)
 
     def _open_next_chunk(self) -> bytes:
-        stored_size = self._chunk_size + TAG_SIZE
+        stored_size = self.chunk_size + TAG_SIZE
         ciphertext = self._lookahead + read_exact(
             self._src, stored_size - len(self._lookahead)
         )
