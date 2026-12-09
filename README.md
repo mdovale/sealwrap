@@ -11,7 +11,7 @@ It runs on Linux and macOS with Python 3.11 or later.
 ## Install
 
 ```
-pip install .
+pip install sealwrap
 ```
 
 For development, with the test and lint tools:

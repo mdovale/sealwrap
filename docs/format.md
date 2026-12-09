@@ -51,16 +51,16 @@ version, suite id, or KDF id is rejected.
 
 Suite ids:
 
-| Id | Suite                                         |
-| -: | --------------------------------------------- |
-|  1 | AES-256-GCM (default)                         |
+| Id | Suite                                          |
+| -: | ---------------------------------------------- |
+|  1 | AES-256-GCM (default)                          |
 |  2 | ChaCha20-Poly1305, IETF variant, 12-byte nonce |
 
 KDF ids:
 
-| Id | KDF                                      |
-| -: | ---------------------------------------- |
-|  0 | raw key: the KEK is the caller's key      |
+| Id | KDF                                           |
+| -: | --------------------------------------------- |
+|  0 | raw key: the KEK is the caller's key          |
 |  1 | Argon2id(passphrase, salt, memory_cost, t, p) |
 
 With KDF id 1 the salt is 16 random bytes, new for every container. With
@@ -156,7 +156,7 @@ raises `FormatError`, and it is checked before anything is sized from it.
 | Argon2id memory    | 8 × p KiB to 2^20 KiB (1 GiB)                        |
 | member path        | 4096 bytes, each component 255 bytes                 |
 | members            | 2^20 per container                                   |
-| plaintext          | 2^48 bytes per file key, member records included      |
+| plaintext          | 2^48 bytes per file key, member records included     |
 | chunks             | 2^32 per file key, index 0 through 2^32 − 1          |
 
 The chunk size is checked before a chunk buffer is allocated, so a chunk
