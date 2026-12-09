@@ -42,4 +42,25 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e . --group dev
       - name: Test
-        run: python -m pytest
+        shell: bash
+        run: |
+          set +e
+          python -m pytest --tb=short -x > pytest-out.txt 2>&1
+          code=$?
+          cat pytest-out.txt
+          if [ "$code" -ne 0 ]; then
+            python -c '
+import pathlib
+text = pathlib.Path("pytest-out.txt").read_text(errors="replace")
+lines = [line for line in text.splitlines() if line.strip()]
+start = 0
+for index, line in enumerate(lines):
+    if "FAILED" in line or line.startswith("E ") or line.startswith(">"):
+        start = max(0, index - 8)
+kept = lines[start:][-30:]
+for line in kept:
+    safe = line.replace("%", "%25").replace("\r", "")[:500]
+    print("::error::" + safe)
+'
+            exit "$code"
+          fi
