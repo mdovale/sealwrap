@@ -1,6 +1,6 @@
 import os
-import resource
 import stat
+import sys
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,7 +9,7 @@ import pytest
 from crafted import END, KEY, directory, record, seal
 
 import sealwrap
-from sealwrap import archive
+from sealwrap import archive, fs
 from sealwrap.format import DEFAULT_CHUNK_SIZE
 from sealwrap.kdf import KdfParams
 from sealwrap.rename import rename_noreplace
@@ -90,15 +90,25 @@ def test_recorded_modes_are_masked(tmp_path: Path) -> None:
     sealwrap.unpack(container, tmp_path / "dest", key=KEY)
     dest = tmp_path / "dest"
 
-    def mode(path: Path) -> int:
-        return stat.S_IMODE(path.lstat().st_mode)
+    def assert_mode(path: Path, expected: int, *, directory: bool = False) -> None:
+        info = path.lstat()
+        actual = stat.S_IMODE(info.st_mode)
+        if os.name == "nt":
+            # Windows reports the read-only attribute, not Unix permission bits.
+            if directory:
+                assert stat.S_ISDIR(info.st_mode)
+            else:
+                assert stat.S_ISREG(info.st_mode)
+                assert bool(actual & stat.S_IWRITE) is bool(expected & 0o200)
+            return
+        assert actual == expected
 
-    assert mode(dest) == 0o700
-    assert mode(dest / "open") == 0o700
-    assert mode(dest / "open" / "world") == 0o600
-    assert mode(dest / "open" / "setuid") == 0o600
-    assert mode(dest / "open" / "readonly") == 0o400
-    assert mode(dest / "open" / "none") == 0o000
+    assert_mode(dest, 0o700, directory=True)
+    assert_mode(dest / "open", 0o700, directory=True)
+    assert_mode(dest / "open" / "world", 0o600)
+    assert_mode(dest / "open" / "setuid", 0o600)
+    assert_mode(dest / "open" / "readonly", 0o400)
+    assert_mode(dest / "open" / "none", 0o000)
 
 
 def bad_final_tag(tmp_path: Path) -> Path:
@@ -122,18 +132,18 @@ def test_bad_final_tag_applies_no_mode_and_leaves_nothing(
     created = []
     real_make_file = archive._make_file
     applied: list[int] = []
-    real_fchmod = os.fchmod
+    real_chmod = fs.chmod_fd
 
     def make_file(name: str, parent_fd: int, pieces: object) -> None:
         created.append(name)
         real_make_file(name, parent_fd, pieces)  # type: ignore[arg-type]
 
-    def fchmod(fd: int, mode: int) -> None:
+    def chmod_fd(fd: int, mode: int) -> None:
         applied.append(mode)
-        real_fchmod(fd, mode)
+        real_chmod(fd, mode)
 
     monkeypatch.setattr(archive, "_make_file", make_file)
-    monkeypatch.setattr(os, "fchmod", fchmod)
+    monkeypatch.setattr(fs, "chmod_fd", chmod_fd)
     with pytest.raises(sealwrap.AuthenticationError):
         sealwrap.unpack(container, tmp_path / "dest", key=KEY)
     assert created == ["first"]
@@ -234,6 +244,12 @@ def test_interrupt_removes_the_staging_directory(
 @pytest.fixture
 def descriptors_for_deep_trees() -> Iterator[None]:
     """Raise the soft descriptor limit: each nesting level holds one open."""
+    if sys.platform == "win32":
+        fs.raise_open_limit(4096)
+        yield
+        return
+    import resource
+
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
     if wanted < 1200:
@@ -272,7 +288,7 @@ def test_symlink_at_the_destination_is_not_followed(tmp_path: Path) -> None:
     container = seal(record("a", b"1") + END, tmp_path / "c.swp")
     target = tmp_path / "target"
     target.mkdir()
-    (tmp_path / "dest").symlink_to(target)
+    (tmp_path / "dest").symlink_to(target, target_is_directory=True)
     (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
     with pytest.raises(sealwrap.SealwrapError, match="already exists"):
         sealwrap.unpack(container, tmp_path / "dest", key=KEY)
@@ -300,7 +316,7 @@ def test_existing_staging_name_is_never_reused(
     container = seal(record("a", b"1") + END, tmp_path / "c.swp")
     target = tmp_path / "target"
     target.mkdir()
-    (tmp_path / ".sealwrap-partial-fixed").symlink_to(target)
+    (tmp_path / ".sealwrap-partial-fixed").symlink_to(target, target_is_directory=True)
     monkeypatch.setattr("secrets.token_hex", lambda size: "fixed")
     with pytest.raises(FileExistsError):
         sealwrap.unpack(container, tmp_path / "dest", key=KEY)

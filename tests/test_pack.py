@@ -1,5 +1,6 @@
 import inspect
 import os
+import stat
 import time
 import unicodedata
 from collections.abc import Callable
@@ -9,7 +10,7 @@ import pytest
 from crafted import KEY
 
 import sealwrap
-from sealwrap import format
+from sealwrap import format, fs
 from sealwrap.format import DEFAULT_CHUNK_SIZE, HEADER_SIZE
 from sealwrap.kdf import KdfParams
 
@@ -30,7 +31,8 @@ def entries(directory: Path) -> set[str]:
 
 def test_pack_stores_the_tree_with_directories_first(tmp_path: Path) -> None:
     source = make_tree(tmp_path)
-    os.chmod(source / "a.txt", 0o640)
+    if os.name != "nt":
+        os.chmod(source / "a.txt", 0o640)
     output = tmp_path / "out.swp"
     sealwrap.pack([source], output, key=KEY)
     members = sealwrap.list_members(output, key=KEY)
@@ -42,8 +44,15 @@ def test_pack_stores_the_tree_with_directories_first(tmp_path: Path) -> None:
         ("src/sub/empty", True, 0),
         ("src/zero", False, 0),
     ]
-    assert members[1].mode == 0o640
-    assert output.stat().st_mode & 0o777 == 0o600
+    recorded = stat.S_IMODE((source / "a.txt").stat().st_mode)
+    assert members[1].mode == recorded
+    if os.name != "nt":
+        assert recorded == 0o640
+    output_mode = stat.S_IMODE(output.stat().st_mode)
+    if os.name == "nt":
+        assert output_mode & stat.S_IWRITE
+    else:
+        assert output_mode == 0o600
 
 
 def test_several_sources_become_top_level_members(tmp_path: Path) -> None:
@@ -79,7 +88,7 @@ def assert_refused(
 
 def test_symlink_sources_are_refused(tmp_path: Path) -> None:
     source = make_tree(tmp_path)
-    (tmp_path / "link").symlink_to(source)
+    (tmp_path / "link").symlink_to(source, target_is_directory=True)
     (tmp_path / "filelink").symlink_to(source / "a.txt")
     assert_refused(tmp_path, [tmp_path / "link"], sealwrap.UnsafePathError)
     assert_refused(tmp_path, [str(tmp_path / "link") + "/"], sealwrap.UnsafePathError)
@@ -89,15 +98,18 @@ def test_symlink_sources_are_refused(tmp_path: Path) -> None:
 
 def test_nested_symlink_is_refused(tmp_path: Path) -> None:
     source = make_tree(tmp_path)
-    (source / "sub" / "escape").symlink_to("/etc")
+    (source / "sub" / "escape").symlink_to(source / "a.txt")
     assert_refused(tmp_path, [source], sealwrap.UnsafePathError)
 
 
 def test_fifo_is_refused(tmp_path: Path) -> None:
+    mkfifo = getattr(os, "mkfifo", None)
+    if mkfifo is None:
+        pytest.skip("this platform has no fifos")
     source = make_tree(tmp_path)
-    os.mkfifo(tmp_path / "pipe")
+    mkfifo(tmp_path / "pipe")
     assert_refused(tmp_path, [tmp_path / "pipe"], sealwrap.UnsafePathError)
-    os.mkfifo(source / "sub" / "pipe")
+    mkfifo(source / "sub" / "pipe")
     assert_refused(tmp_path, [source], sealwrap.UnsafePathError)
 
 
@@ -110,25 +122,25 @@ def test_source_swapped_for_a_symlink_before_open_fails(
     secret.write_bytes(b"do not read")
     secret_inode = secret.stat().st_ino
     victim = source / "a.txt" if nested else source
-    real_open = os.open
+    real_open = fs.open_entry
     real_read = os.read
     inodes_read = []
 
-    def swapping_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
-        if os.path.basename(os.fspath(path).rstrip("/")) == victim.name:
+    def swapping_open(name: str, dir_fd: int | None) -> int:
+        if os.path.basename(os.fspath(name).rstrip("/\\")) == victim.name:
             if victim.is_dir() and not victim.is_symlink():
                 victim.rename(tmp_path / "moved")
             elif victim.exists() and not victim.is_symlink():
                 victim.unlink()
             if not victim.is_symlink():
                 victim.symlink_to(secret)
-        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        return real_open(name, dir_fd)
 
     def recording_read(fd: int, size: int) -> bytes:
         inodes_read.append(os.fstat(fd).st_ino)
         return real_read(fd, size)
 
-    monkeypatch.setattr(os, "open", swapping_open)
+    monkeypatch.setattr(fs, "open_entry", swapping_open)
     monkeypatch.setattr(os, "read", recording_read)
     with pytest.raises(sealwrap.UnsafePathError, match="symbolic link"):
         sealwrap.pack([source], tmp_path / "out.swp", key=KEY)
@@ -194,7 +206,7 @@ def test_output_inside_a_source_is_refused(tmp_path: Path, relative: str) -> Non
 
 def test_output_inside_a_source_through_a_symlinked_parent(tmp_path: Path) -> None:
     source = make_tree(tmp_path)
-    (tmp_path / "alias").symlink_to(source / "sub")
+    (tmp_path / "alias").symlink_to(source / "sub", target_is_directory=True)
     with pytest.raises(sealwrap.SealwrapError, match="inside source directory"):
         sealwrap.pack([source], tmp_path / "alias" / "out.swp", key=KEY)
 

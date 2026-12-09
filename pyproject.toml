@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sealwrap"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pack files and directories into one encrypted container."
 authors = [
     { name = "Miguel Dovale", email = "mikedovale@pm.me" },
@@ -19,6 +19,7 @@ dependencies = [
 ]
 classifiers = [
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Security :: Cryptography",

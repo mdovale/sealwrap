@@ -1,8 +1,7 @@
 """Run the installed sealwrap command as a subprocess."""
 
 import os
-import pty
-import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,20 +15,33 @@ import sealwrap
 from sealwrap.format import HEADER_SIZE, Header
 from sealwrap.kdf import KdfParams
 
-SEALWRAP = Path(sys.executable).with_name("sealwrap")
+
+def sealwrap_command() -> Path:
+    """The installed console script, next to Python or on PATH."""
+    found = shutil.which("sealwrap")
+    if found is not None:
+        return Path(found)
+    names = ("sealwrap.exe", "sealwrap") if os.name == "nt" else ("sealwrap",)
+    for name in names:
+        candidate = Path(sys.executable).with_name(name)
+        if candidate.is_file():
+            return candidate
+    scripts = Path(sys.executable).parent / "Scripts" / "sealwrap.exe"
+    if scripts.is_file():
+        return scripts
+    pytest.fail("sealwrap is missing; install the project first")
 
 
 @pytest.fixture(autouse=True)
 def installed() -> None:
-    if not SEALWRAP.exists():
-        pytest.fail(f"{SEALWRAP} is missing; install the project first")
+    sealwrap_command()
 
 
 def run(
     *args: str | Path, stdin: int | None = subprocess.DEVNULL
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [SEALWRAP, *map(str, args)],
+        [sealwrap_command(), *map(str, args)],
         stdin=stdin,
         capture_output=True,
         text=True,
@@ -48,9 +60,15 @@ def assert_one_line_error(result: subprocess.CompletedProcess[str]) -> str:
 
 def run_with_terminal(args: list[str], answers: list[str]) -> tuple[int, str]:
     """Run sealwrap on a pseudo-terminal and answer its passphrase prompts."""
+    if sys.platform == "win32":
+        pytest.fail("prompt tests need a POSIX pseudo-terminal")
+    import pty
+    import select
+
+    command = sealwrap_command()
     pid, fd = pty.fork()
     if pid == 0:
-        os.execv(SEALWRAP, [str(SEALWRAP), *args])
+        os.execv(command, [str(command), *args])
     output = b""
     answered = 0
     deadline = time.monotonic() + 60
@@ -200,6 +218,9 @@ def test_no_secret_and_no_terminal_exits_without_reading_stdin(tmp_path: Path) -
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="prompt tests need a POSIX pseudo-terminal"
+)
 def test_prompted_passphrase_round_trip(tmp_path: Path) -> None:
     (tmp_path / "f").write_bytes(b"secret data")
     archive = tmp_path / "out.swp"
@@ -214,6 +235,9 @@ def test_prompted_passphrase_round_trip(tmp_path: Path) -> None:
     assert output.rstrip().endswith(" f")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="prompt tests need a POSIX pseudo-terminal"
+)
 def test_prompted_passphrases_must_match(tmp_path: Path) -> None:
     (tmp_path / "f").write_bytes(b"x")
     status, output = run_with_terminal(
@@ -225,6 +249,9 @@ def test_prompted_passphrases_must_match(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="prompt tests need a POSIX pseudo-terminal"
+)
 def test_prompted_passphrase_must_not_be_empty(tmp_path: Path) -> None:
     (tmp_path / "f").write_bytes(b"x")
     status, output = run_with_terminal(
@@ -335,9 +362,15 @@ def test_existing_output_is_a_one_line_error(tmp_path: Path) -> None:
 
 def test_missing_input_is_a_one_line_error(tmp_path: Path) -> None:
     result = run("list", tmp_path / "missing", "--key-file", write_key(tmp_path))
-    assert "No such file" in assert_one_line_error(result)
+    error = assert_one_line_error(result)
+    assert "missing" in error
+    assert "No such file" in error or "cannot find the file" in error.lower()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows terminates the process without delivering SIGTERM",
+)
 def test_sigterm_during_unpack_removes_the_staging_directory(tmp_path: Path) -> None:
     big = tmp_path / "big"
     with big.open("wb") as file:
@@ -347,7 +380,15 @@ def test_sigterm_during_unpack_removes_the_staging_directory(tmp_path: Path) -> 
     sealwrap.pack([big], archive, key=KEY)
     big.unlink()
     process = subprocess.Popen(
-        [SEALWRAP, "unpack", archive, "-d", tmp_path / "dest", "--key-file", key_file],
+        [
+            sealwrap_command(),
+            "unpack",
+            archive,
+            "-d",
+            tmp_path / "dest",
+            "--key-file",
+            key_file,
+        ],
         stdin=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,

@@ -11,7 +11,7 @@ All integers are unsigned and big-endian.
 
 - Python only. Runtime dependencies are `cryptography` and `argon2-cffi`.
   Bulk encryption runs in OpenSSL through `cryptography`. Python 3.11 or
-  later on Linux and macOS. Windows is not supported.
+  later on Linux, macOS, and Windows.
 - Every container gets a new 32-byte file key from
   `secrets.token_bytes(32)`. The payload is only ever encrypted under that
   key. Reusing a passphrase or a raw key repeats the key-encryption key
@@ -213,7 +213,11 @@ The container is written to a new 0600 temporary file in the output's
 parent directory. Its name comes from `secrets`, and it is created with
 `O_CREAT | O_EXCL | O_NOFOLLOW`. On success the temporary file is installed
 with a rename that fails if the output exists: `renameat2` with
-`RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on macOS.
+`RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on macOS,
+and `SetFileInformationByHandle` of `FileRenameInfoEx` with the replace
+flag clear on Windows. Windows opens are relative to a directory handle
+and use `FILE_OPEN_REPARSE_POINT`, so a symlink or junction is opened as
+itself and refused.
 On any failure the temporary file is removed and the output path is left
 as it was.
 
@@ -243,8 +247,14 @@ After the final chunk authenticates, the end marker is read, and the
 archive checks pass, each file gets its recorded mode masked with `0o600`,
 deepest entries first. Setuid, setgid, sticky, execute, group, and other
 bits are never restored. Directories, the destination included, stay 0700.
+On Windows the access list names the owner and administrators, which is
+as close as that platform comes to 0700, and a file whose masked mode has
+no owner write bit is marked read-only. A stored mode of 0 stays readable
+by the owner: clearing the owner's access would also stop a failed unpack
+from deleting the file. The mode stored in the container is unchanged.
 The staging directory is then renamed onto the destination with
-`RENAME_NOREPLACE` (Linux) or `RENAME_EXCL` (macOS). If the destination
+`RENAME_NOREPLACE` (Linux), `RENAME_EXCL` (macOS), or `FileRenameInfoEx`
+with the replace flag clear (Windows). If the destination
 appeared in the meantime, the install fails and the destination is left
 as it was.
 
@@ -256,7 +266,8 @@ Pack and unpack hold one directory descriptor per level of nesting. A tree
 nested deeper than the process's open-file limit fails with an OS error
 and leaves no output. The command-line tool raises its soft limit to 4096
 descriptors where the hard limit allows, which covers the deepest path the
-format permits.
+format permits. On Windows that limit is the C runtime's, whose default
+of 512 would not.
 
 ## Streaming and the open_stream rule
 
@@ -322,7 +333,7 @@ untrusted user can write.
 
 Public-key recipients, age compatibility, post-quantum algorithms,
 signatures, compression, random access to one member, multi-recipient
-wrap, key commitment, deterministic archives, and Windows. Suite and KDF
+wrap, key commitment, and deterministic archives. Suite and KDF
 ids are left free for them.
 
 ## Chunk size

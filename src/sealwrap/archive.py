@@ -6,11 +6,13 @@ import os
 import secrets
 import stat
 import struct
+import sys
 import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 
+from sealwrap import fs
 from sealwrap.crypto import MAX_PLAINTEXT, suite_from_name
 from sealwrap.errors import FormatError, SealwrapError, UnsafePathError
 from sealwrap.format import (
@@ -25,11 +27,6 @@ from sealwrap.kdf import KdfParams
 from sealwrap.rename import rename_noreplace
 
 StrPath = str | os.PathLike[str]
-
-_OPEN_ENTRY = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_OPEN_PARENT = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-_OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_CREATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 STAGING_PREFIX = ".sealwrap-partial-"
 
@@ -235,7 +232,7 @@ def _open_entry(
     Anything other than a regular file or a directory is refused.
     """
     try:
-        fd = os.open(name, _OPEN_ENTRY, dir_fd=dir_fd)
+        fd = fs.open_entry(name, dir_fd)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise UnsafePathError(f"{shown} is a symbolic link") from None
@@ -252,7 +249,8 @@ def _open_entry(
 def _open_source(source: StrPath) -> _Source:
     shown = os.fspath(source)
     # A trailing slash makes open() follow a final symlink despite O_NOFOLLOW.
-    path = shown.rstrip("/")
+    # A trailing backslash does the same on Windows.
+    path = shown.rstrip("/\\") if sys.platform == "win32" else shown.rstrip("/")
     if not path:
         raise UnsafePathError("cannot pack the root directory")
     name = check_component(os.fsencode(os.path.basename(path)))
@@ -265,28 +263,11 @@ def _open_output_parent(destination: StrPath) -> tuple[int, str]:
     head, name = os.path.split(os.fspath(destination))
     if name in ("", ".", ".."):
         raise ValueError(f"{os.fspath(destination)} does not name a file")
-    return os.open(head or ".", _OPEN_PARENT), name
+    return fs.open_parent(head or "."), name
 
 
 def _exists(name: str, dir_fd: int) -> bool:
-    try:
-        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _directory_and_ancestors(dir_fd: int) -> set[tuple[int, int]]:
-    """Return the (device, inode) of dir_fd and of every directory above it."""
-    found: set[tuple[int, int]] = set()
-    relative = "."
-    while True:
-        info = os.stat(relative, dir_fd=dir_fd)
-        identity = (info.st_dev, info.st_ino)
-        if identity in found:
-            return found
-        found.add(identity)
-        relative = os.path.join(relative, "..")
+    return fs.exists(name, dir_fd)
 
 
 class _ArchiveWriter:
@@ -358,8 +339,9 @@ class _ArchiveWriter:
         The pack fails if the file is shorter or longer than that, or if its
         size, mtime, or ctime changed while it was read.
         """
-        self._add_record(KIND_FILE, parts, before.st_mode, before.st_size)
-        remaining = before.st_size
+        size, mtime_ns, change_ns = fs.stamp(fd)
+        self._add_record(KIND_FILE, parts, before.st_mode, size)
+        remaining = size
         while remaining:
             piece = os.read(fd, min(remaining, self._chunk_size))
             if not piece:
@@ -368,12 +350,7 @@ class _ArchiveWriter:
             remaining -= len(piece)
         if os.read(fd, 1):
             raise SealwrapError(f"{shown} grew while it was being packed")
-        after = os.fstat(fd)
-        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-        ):
+        if fs.stamp(fd) != (size, mtime_ns, change_ns):
             raise SealwrapError(f"{shown} changed while it was being packed")
 
     def _add_record(
@@ -388,7 +365,7 @@ class _ArchiveWriter:
 
 
 def _names(dir_fd: int) -> Iterator[str]:
-    return iter(sorted(os.listdir(dir_fd)))
+    return iter(sorted(fs.listdir(dir_fd)))
 
 
 def pack(
@@ -431,7 +408,7 @@ def pack(
         top_level = MemberIndex()
         for source in opened:
             top_level.add((source.name,), is_dir=stat.S_ISDIR(source.stat.st_mode))
-        output_parents = _directory_and_ancestors(parent_fd)
+        output_parents = fs.ancestors(parent_fd)
         for source in opened:
             if (source.stat.st_dev, source.stat.st_ino) in output_parents:
                 raise SealwrapError(
@@ -439,9 +416,9 @@ def pack(
                 )
 
         temporary = f".sealwrap-{secrets.token_hex(16)}.tmp"
-        fd = os.open(temporary, _CREATE_FILE, 0o600, dir_fd=parent_fd)
+        fd = fs.create_file(temporary, parent_fd)
         try:
-            os.fchmod(fd, 0o600)
+            fs.chmod_fd(fd, 0o600)
             with open(fd, "wb", buffering=0, closefd=False) as out:
                 stream = start_container(
                     out,
@@ -462,7 +439,7 @@ def pack(
                 raise SealwrapError(f"{shown_destination} already exists") from None
         except BaseException:
             with suppress(OSError):
-                os.unlink(temporary, dir_fd=parent_fd)
+                fs.unlink(temporary, parent_fd)
             raise
         finally:
             os.close(fd)
@@ -490,7 +467,7 @@ class _OpenDirectories:
             shared += 1
         self._close_below(shared)
         for name in parts[shared:]:
-            fd = os.open(name, _OPEN_DIRECTORY, dir_fd=self._current())
+            fd = fs.open_directory(name, self._current())
             self._fds.append(fd)
             self._names.append(name)
         return self._current()
@@ -514,16 +491,16 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _make_directory(name: str, parent_fd: int) -> None:
-    os.mkdir(name, 0o700, dir_fd=parent_fd)
-    fd = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+    fs.mkdir(name, parent_fd)
+    fd = fs.open_directory(name, parent_fd)
     try:
-        os.fchmod(fd, 0o700)
+        fs.chmod_fd(fd, 0o700)
     finally:
         os.close(fd)
 
 
 def _make_file(name: str, parent_fd: int, pieces: Iterator[bytes]) -> None:
-    fd = os.open(name, _CREATE_FILE, 0o600, dir_fd=parent_fd)
+    fd = fs.create_file(name, parent_fd)
     try:
         for piece in pieces:
             _write_all(fd, piece)
@@ -560,9 +537,9 @@ def _apply_modes(root_fd: int, modes: list[tuple[tuple[str, ...], int]]) -> None
     try:
         for parts, mode in sorted(modes, key=lambda item: len(item[0]), reverse=True):
             parent_fd = directories.open(parts[:-1])
-            fd = os.open(parts[-1], _OPEN_ENTRY, dir_fd=parent_fd)
+            fd = fs.open_for_chmod(parts[-1], parent_fd)
             try:
-                os.fchmod(fd, mode & 0o600)
+                fs.chmod_fd(fd, mode & 0o600)
             finally:
                 os.close(fd)
     finally:
@@ -593,13 +570,13 @@ def _remove_contents(root_fd: int) -> None:
                 stack.pop()
                 if stack:
                     os.close(current.fd)
-                    os.rmdir(current.name, dir_fd=stack[-1].fd)
+                    fs.rmdir(current.name, stack[-1].fd)
                 continue
-            info = os.stat(name, dir_fd=current.fd, follow_symlinks=False)
+            info = fs.stat_at(name, current.fd, follow=False)
             if not stat.S_ISDIR(info.st_mode):
-                os.unlink(name, dir_fd=current.fd)
+                fs.unlink(name, current.fd)
                 continue
-            fd = os.open(name, _OPEN_DIRECTORY, dir_fd=current.fd)
+            fd = fs.open_directory(name, current.fd)
             try:
                 stack.append(_Emptying(fd, name, _names(fd)))
             except BaseException:
@@ -624,6 +601,8 @@ def unpack(
     every archive check has passed. On any failure it is deleted.
 
     Files get their recorded mode masked with 0o600. Directories are 0o700.
+    On Windows the access list names the owner and administrators, and a
+    file whose masked mode has no owner write bit is marked read-only.
     Pass exactly one of passphrase or key. key is 32 raw bytes.
     """
     check_secret(passphrase, key)
@@ -638,15 +617,15 @@ def unpack(
         stream = open_container(file, passphrase=passphrase, key=key)
 
         staging = STAGING_PREFIX + secrets.token_hex(16)
-        os.mkdir(staging, 0o700, dir_fd=parent_fd)
+        fs.mkdir(staging, parent_fd)
         try:
-            staging_fd = os.open(staging, _OPEN_DIRECTORY, dir_fd=parent_fd)
+            staging_fd = fs.open_directory(staging, parent_fd)
         except BaseException:
             with suppress(OSError):
-                os.rmdir(staging, dir_fd=parent_fd)
+                fs.rmdir(staging, parent_fd)
             raise
         try:
-            os.fchmod(staging_fd, 0o700)
+            fs.chmod_fd(staging_fd, 0o700)
             modes = _extract(stream, staging_fd)
             _apply_modes(staging_fd, modes)
             try:
@@ -656,7 +635,7 @@ def unpack(
         except BaseException:
             with suppress(OSError):
                 _remove_contents(staging_fd)
-                os.rmdir(staging, dir_fd=parent_fd)
+                fs.rmdir(staging, parent_fd)
             raise
         finally:
             os.close(staging_fd)

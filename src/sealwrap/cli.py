@@ -3,7 +3,6 @@
 import argparse
 import getpass
 import os
-import resource
 import signal
 import sys
 import warnings
@@ -187,6 +186,15 @@ def _terminate(signum: int, frame: FrameType | None) -> NoReturn:
 
 
 def _raise_descriptor_limit() -> None:
+    if sys.platform == "win32":
+        # The C runtime defaults to 512 descriptors, short of a 4096-byte path.
+        from sealwrap.fs import raise_open_limit
+
+        with suppress(OSError):
+            raise_open_limit(_WANTED_DESCRIPTORS)
+        return
+    import resource
+
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = _WANTED_DESCRIPTORS
     if hard != resource.RLIM_INFINITY:

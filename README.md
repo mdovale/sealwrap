@@ -6,7 +6,7 @@ modes, and contents all go inside the encrypted stream. The same code is
 available as a Python library, which also exposes the streaming encryption
 underneath for tools that want to seal a byte stream without the archive.
 
-It runs on Linux and macOS with Python 3.11 or later.
+It runs on Linux, macOS, and Windows with Python 3.11 or later.
 
 ## Install
 
@@ -71,7 +71,9 @@ AES-256-GCM; pass `--cipher chacha20-poly1305` for ChaCha20-Poly1305.
 symlink at a source or anywhere below it, and rejects symlinks and special
 files. Both reject unsafe paths and names that collide under Unicode
 normalization or case folding. Unpacked files
-keep at most their owner read and write bits; directories are 0700.
+keep at most their owner read and write bits; directories are 0700. On
+Windows the access list names the owner and administrators, and a file
+with no owner write bit is marked read-only.
 
 ## What the format does not hide
 
