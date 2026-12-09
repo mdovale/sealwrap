@@ -324,14 +324,23 @@ def test_list_escapes_control_characters(tmp_path: Path) -> None:
 def test_error_messages_escape_names(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.write_bytes(b"x")
-    link = tmp_path / "evil\x1b]0;title\x07\nname"
+    # Windows file names reject the control characters a POSIX name can hold.
+    if sys.platform == "win32":
+        raw = "evil\u202ename"
+        escaped = "evil\\u202ename"
+        hidden = "\u202e"
+    else:
+        raw = "evil\x1b]0;title\x07\nname"
+        escaped = "\\x1b]0;title\\x07\\x0aname"
+        hidden = "\x1b"
+    link = tmp_path / raw
     link.symlink_to(target)
     result = run(
         "pack", link, "-o", tmp_path / "out", "--key-file", write_key(tmp_path)
     )
     error = assert_one_line_error(result)
-    assert "\x1b" not in error
-    assert "\\x1b]0;title\\x07\\x0aname" in error
+    assert hidden not in error
+    assert escaped in error
     assert "symbolic link" in error
 
 

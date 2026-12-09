@@ -320,7 +320,7 @@ def test_source_name_that_is_not_utf8_is_refused(tmp_path: Path) -> None:
     source.mkdir()
     try:
         (source / os.fsdecode(b"bad\xff")).write_bytes(b"x")
-    except OSError:
+    except (OSError, UnicodeError):
         pytest.skip("this volume refuses names that are not UTF-8")
     assert_refused(tmp_path, [source], sealwrap.UnsafePathError)
 

@@ -188,6 +188,13 @@ if sys.platform == "win32":
         _kernel.SetFileInformationByHandle.restype = wintypes.BOOL
         _kernel.GetCurrentProcess.argtypes = []
         _kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        _kernel.GetFinalPathNameByHandleW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        _kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
         _kernel.LocalFree.argtypes = [ctypes.c_void_p]
         _kernel.LocalFree.restype = ctypes.c_void_p
         _ntdll.NtCreateFile.argtypes = [
@@ -574,8 +581,36 @@ if sys.platform == "win32":
         finally:
             os.close(fd)
 
+    def _dos_path(handle: int) -> str:
+        """The final ``\\\\?\\`` path of an open handle."""
+        length = 512
+        while True:
+            buf = ctypes.create_unicode_buffer(length)
+            written = int(_kernel.GetFinalPathNameByHandleW(handle, buf, length, 0))
+            if written == 0:
+                _raise_last()
+            if written < length:
+                return buf.value
+            length = written
+
+    def _directory_parent(path: str) -> str | None:
+        """The directory above a ``\\\\?\\`` path, or None at a drive root."""
+        trimmed = path.rstrip("\\")
+        if trimmed.endswith(":"):
+            return None
+        parent, sep, name = trimmed.rpartition("\\")
+        if not sep or not name:
+            return None
+        if parent.endswith(":"):
+            return parent + "\\"
+        return parent
+
     def ancestors(dir_fd: int) -> set[tuple[int, int]]:
-        """Device and file index of dir_fd and of every directory above it."""
+        """Device and file index of dir_fd and of every directory above it.
+
+        Each parent is opened from the handle's final path. fstat supplies
+        the ids, which are the same fields pack recorded for the source.
+        """
         found: set[tuple[int, int]] = set()
         current = dir_fd
         opened: list[int] = []
@@ -586,14 +621,14 @@ if sys.platform == "win32":
                 if identity in found:
                     return found
                 found.add(identity)
+                parent_path = _directory_parent(_dos_path(_handle(current)))
+                if parent_path is None:
+                    return found
                 try:
-                    parent = _nt_open(
-                        "..",
-                        _handle(current),
+                    parent = _create_file_w(
+                        parent_path,
                         _READ_ACCESS,
-                        _FILE_OPEN,
-                        _relative_options(directory=True, nofollow=False),
-                        0,
+                        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_ATTRIBUTE_NORMAL,
                     )
                 except OSError:
                     return found

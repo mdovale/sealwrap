@@ -207,7 +207,8 @@ an exception, a warning, or output.
 ## Pack
 
 `pack` refuses an output path that exists, a symlink included, and an
-output path inside any source directory.
+output path inside any source directory. On Windows that check compares
+file indexes while walking parents of the output directory's final path.
 
 The container is written to a new 0600 temporary file in the output's
 parent directory. Its name comes from `secrets`, and it is created with
