@@ -214,8 +214,10 @@ parent directory. Its name comes from `secrets`, and it is created with
 `O_CREAT | O_EXCL | O_NOFOLLOW`. On success the temporary file is installed
 with a rename that fails if the output exists: `renameat2` with
 `RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on macOS,
-and `SetFileInformationByHandle` of `FileRenameInfoEx` with the replace
-flag clear on Windows. Windows opens are relative to a directory handle
+and `NtSetInformationFile` of `FileRenameInformationEx` with the replace
+flag clear on Windows. `SetFileInformationByHandle` turns a relative name
+into a full path and then rejects the directory handle, so the rename is
+the native call, which stays relative to that handle. Windows opens are relative to a directory handle
 and use `FILE_OPEN_REPARSE_POINT`, so a symlink or junction is opened as
 itself and refused.
 On any failure the temporary file is removed and the output path is left
@@ -253,8 +255,8 @@ no owner write bit is marked read-only. A stored mode of 0 stays readable
 by the owner: clearing the owner's access would also stop a failed unpack
 from deleting the file. The mode stored in the container is unchanged.
 The staging directory is then renamed onto the destination with
-`RENAME_NOREPLACE` (Linux), `RENAME_EXCL` (macOS), or `FileRenameInfoEx`
-with the replace flag clear (Windows). If the destination
+`RENAME_NOREPLACE` (Linux), `RENAME_EXCL` (macOS), or
+`FileRenameInformationEx` with the replace flag clear (Windows). If the destination
 appeared in the meantime, the install fails and the destination is left
 as it was.
 

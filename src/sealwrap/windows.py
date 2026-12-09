@@ -98,7 +98,9 @@ if sys.platform == "win32":
     _NOT_FOUND = {2, 3}
     _EXISTS = {80, 183}
     _FILE_BASIC_INFO_CLASS = 0
-    _FILE_RENAME_INFO_EX = 22
+    # NtSetInformationFile class. The Win32 FileRenameInfoEx call rewrites a
+    # relative name into a full path and then rejects the directory handle.
+    _FILE_RENAME_INFORMATION_EX = 65
     _FILE_DISPOSITION_INFO_EX = 21
     _FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
     _FILE_NAMES_INFORMATION = 12
@@ -216,6 +218,14 @@ if sys.platform == "win32":
             wintypes.BOOLEAN,
         ]
         _ntdll.NtQueryDirectoryFile.restype = ctypes.c_ulong
+        _ntdll.NtSetInformationFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_IoStatusBlock),
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_int,
+        ]
+        _ntdll.NtSetInformationFile.restype = ctypes.c_ulong
         _ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_ulong]
         _ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
         _adv.OpenProcessToken.argtypes = [
@@ -718,7 +728,11 @@ if sys.platform == "win32":
             )
 
     def rename_noreplace(dir_fd: int, src: str, dst: str) -> None:
-        """Rename src to dst under dir_fd. Fails, changing nothing, if dst exists."""
+        """Rename src to dst under dir_fd. Fails, changing nothing, if dst exists.
+
+        The native rename keeps dst relative to dir_fd. Flags stay 0, so an
+        existing destination is left untouched.
+        """
         handle = _open_rename_source(src, dir_fd)
         try:
             encoded = dst.encode("utf-16-le")
@@ -732,13 +746,21 @@ if sys.platform == "win32":
                 ]
 
             info = RenameInfo(0, _handle(dir_fd), len(encoded), dst)
-            if not _kernel.SetFileInformationByHandle(
-                handle, _FILE_RENAME_INFO_EX, ctypes.byref(info), ctypes.sizeof(info)
-            ):
-                error = ctypes.get_last_error()
-                if error in _EXISTS:
-                    raise FileExistsError(error, ctypes.FormatError(error).strip(), dst)
-                raise _winerror(error, dst)
+            # The structure is padded out to pointer alignment; the call
+            # wants the bytes through the name and nothing past it.
+            length = RenameInfo.FileName.offset + len(encoded)
+            io_status = _IoStatusBlock()
+            status = int(
+                _ntdll.NtSetInformationFile(
+                    handle,
+                    ctypes.byref(io_status),
+                    ctypes.byref(info),
+                    length,
+                    _FILE_RENAME_INFORMATION_EX,
+                )
+            )
+            if status != 0:
+                _raise_status(status, dst)
         finally:
             _close(handle)
 else:

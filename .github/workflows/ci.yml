@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          python -m pytest --tb=short -x > pytest-out.txt 2>&1
+          python -m pytest --tb=short > pytest-out.txt 2>&1
           code=$?
           cat pytest-out.txt
           if [ "$code" -ne 0 ]; then
