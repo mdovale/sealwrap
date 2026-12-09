@@ -55,7 +55,10 @@ released, and the last chunk is marked, so truncated or extended files are
 detected. `pack`, `unpack`, and `list` never expose a partial result:
 `unpack` extracts into a hidden staging directory and moves it into place
 only after the whole container has checked out, and `list` returns nothing
-until then. `seal_stream` and `open_stream` work on raw byte streams.
+until then. Some mounts, such as Docker Desktop bind mounts on WSL2, NFS,
+and FUSE, reject that exclusive move. There the output name is claimed
+first and then filled, so a process killed at that moment can leave a
+partial output; any other failure still removes it. `seal_stream` and `open_stream` work on raw byte streams.
 `open_stream` is the exception: it writes each chunk as soon as that chunk
 verifies. If it raises, everything it already wrote is untrusted and must
 be discarded. Do not point it at a pipe, a socket, or any output you

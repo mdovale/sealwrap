@@ -224,6 +224,25 @@ itself and refused.
 On any failure the temporary file is removed and the output path is left
 as it was.
 
+Some filesystems reject the flag: Docker Desktop's 9p and virtiofs bind
+mounts on WSL2, NFS, FUSE, and similar mounts. The rename then fails with
+`EINVAL`, `ENOSYS`, `EOPNOTSUPP`, or `ENOTSUP`, and `EINVAL` cannot be told
+apart from a bad flag, so sealwrap installs the file another way. It first
+hard-links the temporary file at the output name with `linkat`, without
+following symlinks, and removes the temporary name. `linkat` fails if the
+output exists, a symlink included. If the filesystem has no hard links
+(`EPERM`, `EINVAL`, `ENOSYS`, `EOPNOTSUPP`, or `ENOTSUP`), sealwrap creates
+the output with `O_CREAT | O_EXCL | O_NOFOLLOW` and mode 0600, which also
+fails if it exists, sets 0600 through its descriptor, copies the temporary
+file into it with `read` and `write`, calls `fsync`, and removes the
+temporary file. If the copy fails or is interrupted, the output is removed
+before the temporary file. Any other error fails the pack. A plain rename
+is never used, because it would replace an output created in the meantime.
+The copy claims the output name before the container is in it, so a
+process killed during the copy can leave a partial container at the output
+path. Where the flag works, and where the hard link does, the output
+appears only once it is complete.
+
 Sources are walked with directory file descriptors. Every entry is opened
 with `O_NOFOLLOW | O_NONBLOCK` relative to its parent's descriptor, and its
 type is taken from `fstat` on that descriptor. Anything other than a
@@ -261,6 +280,20 @@ The staging directory is then renamed onto the destination with
 appeared in the meantime, the install fails and the destination is left
 as it was.
 
+Where the filesystem rejects the flag, as described under Pack, a
+directory cannot be hard-linked. sealwrap instead creates the destination
+with `mkdir` at mode 0700, which fails if the name exists, a symlink
+included, opens it with `O_DIRECTORY | O_NOFOLLOW`, and sets 0700 through
+that descriptor. Each entry of the staging directory is then renamed into
+it, from one directory descriptor to the other. That moves whole subtrees
+without rewriting file bytes, and keeps the modes already applied. The
+empty staging directory is then removed. If a move fails or is
+interrupted, the entries that moved go back to the staging directory and
+the destination is removed before the staging directory is deleted. The
+destination name is claimed before it holds every member, so a process
+killed during the moves can leave a partial tree at the destination. Where
+the flag works, the destination appears only once it is complete.
+
 On any failure or interruption the staging directory is deleted, through
 its descriptor rather than its name. Directories keep mode 0700 at every
 stage, so applied file modes cannot block that cleanup.
@@ -286,7 +319,8 @@ an append-only file, must not use `open_stream`.
 
 `pack`, `unpack`, and `list_members` never write partial plaintext to their
 destination or return a partial member list. `list_members` returns nothing
-until the whole container has authenticated.
+until the whole container has authenticated. The one exception is a process
+killed during the install fallback described under Pack and Unpack.
 
 ## Threat model
 
@@ -324,7 +358,10 @@ discard bytes already written must not use `open_stream`. `pack`,
 `unpack`, and `list_members` do not return or install a partial result.
 
 A killed process or power loss can leave plaintext in a
-`.sealwrap-partial-` staging directory, which the user should delete. The
+`.sealwrap-partial-` staging directory, which the user should delete. On a
+filesystem that rejects the exclusive rename, it can also leave a partial
+container at the `pack` output or a partial tree at the `unpack`
+destination, and the user should delete that too. The
 destination's parent must not be writable by untrusted users. The tools
 still refuse to follow that directory's symlinks and refuse to replace an
 existing destination. `pack` does not follow a symlink at a source or
