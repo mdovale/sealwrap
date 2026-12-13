@@ -1,5 +1,8 @@
 # sealwrap
 
+[![PyPI](https://img.shields.io/pypi/v/sealwrap)](https://pypi.org/project/sealwrap/)
+[![tests](https://github.com/mdovale/sealwrap/actions/workflows/ci.yml/badge.svg)](https://github.com/mdovale/sealwrap/actions/workflows/ci.yml)
+
 sealwrap packs files and directories into one encrypted container and
 opens it again. Packing and encryption are a single step: member names,
 modes, and contents all go inside the encrypted stream. The same code is
